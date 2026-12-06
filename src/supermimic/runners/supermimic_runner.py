@@ -1,4 +1,4 @@
-# Modified by Hongyi Hao, 2026: optional separate sim device (e.g. sim on cpu, learners on mps).
+# Modified by Hongyi Hao, 2026: optional separate sim device (e.g. sim on cpu, learners on mps) and opt-in fp32 Muon Newton-Schulz.
 from __future__ import annotations
 
 import time
@@ -86,6 +86,9 @@ class SuperMimicRunnerCfg:
   train.py resolves this into the motion command's cfg before the env is built
   ('return' drives mjlab's 'external' mode)."""
   return_sampler: ReturnSamplerCfg = field(default_factory=ReturnSamplerCfg)
+  muon_ns_fp32: bool = False
+  """Run Muon's Newton-Schulz orthogonalization in float32 instead of torch's
+  bfloat16 (slow on CPUs). Off by default, which keeps torch.optim.Muon as is."""
 
 
 @dataclass
@@ -285,7 +288,11 @@ class SuperMimicRunner:
       device=self.device,
     )
     self.world_model_learner = WorldModelLearner(
-      self._dynamics, self._representation, self.cfg.wm, device=self.device
+      self._dynamics,
+      self._representation,
+      self.cfg.wm,
+      device=self.device,
+      muon_ns_fp32=self.cfg.muon_ns_fp32,
     )
 
     self._pending_norm_updates: list[tuple] = []
@@ -473,11 +480,20 @@ class SuperMimicRunner:
 
     if isinstance(policy_cfg, ActorCriticPolicyLearnerCfg):
       self.policy_learner = ActorCriticPolicyLearner(
-        actor, critic, self.wm_env, policy_cfg, device=self.device
+        actor,
+        critic,
+        self.wm_env,
+        policy_cfg,
+        device=self.device,
+        muon_ns_fp32=self.cfg.muon_ns_fp32,
       )
     else:
       self.policy_learner = BpttPolicyLearner(
-        actor, self.wm_env, policy_cfg, device=self.device
+        actor,
+        self.wm_env,
+        policy_cfg,
+        device=self.device,
+        muon_ns_fp32=self.cfg.muon_ns_fp32,
       )
 
   def _build_sim_obs_td(

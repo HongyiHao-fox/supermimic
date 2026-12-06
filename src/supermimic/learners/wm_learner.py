@@ -1,4 +1,4 @@
-# Modified by Hongyi Hao, 2026: no torch.compile on MPS.
+# Modified by Hongyi Hao, 2026: opt-in fp32 Muon Newton-Schulz passed through to build_optimizers; no torch.compile on MPS.
 """World model learner (supervised training)."""
 
 from __future__ import annotations
@@ -53,6 +53,7 @@ class WorldModelLearner:
     representation: StateRepresentation,
     cfg: WorldModelLearnerCfg,
     device: str = "cpu",
+    muon_ns_fp32: bool = False,
   ) -> None:
     self.dynamics = dynamics
     self.representation = representation
@@ -60,7 +61,9 @@ class WorldModelLearner:
     self.device = device
 
     self._all_params = list(dynamics.parameters())
-    self.optimizers = build_optimizers([dynamics], self.cfg.lr, device=self.device)
+    self.optimizers = build_optimizers(
+      [dynamics], self.cfg.lr, device=self.device, muon_ns_fp32=muon_ns_fp32
+    )
 
     # Bryson's rule: each named channel group is weighted 1 / nominal_error^2.
     self.loss_group_weights = {
