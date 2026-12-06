@@ -1,3 +1,4 @@
+# Modified by Hongyi Hao, 2026: optional separate sim device (e.g. sim on cpu, learners on mps).
 from __future__ import annotations
 
 import time
@@ -12,6 +13,7 @@ import tyro
 import wandb
 from tensordict import TensorDict
 
+from supermimic.device_bridge import on_device
 from supermimic.envs.world_model_env import WorldModelEnv, sample_start
 from supermimic.learners.policy_learner import (
   ActorCriticPolicyLearner,
@@ -127,7 +129,8 @@ def build_world_model(
 
   print(f"[INFO] State Dim: {num_full_state}, Goal Dim: {num_goals}")
 
-  sim_context = SimContext.from_env(env.unwrapped)
+  # On the learners' device; a no-op when the env shares it.
+  sim_context = SimContext.from_env(env.unwrapped).to(device)
   sim_ctx_dim = sim_context.output_dim
   print(
     f"[INFO] Sim Context: {sim_ctx_dim} dim ({[s.name for s in sim_context.specs]})"
@@ -237,12 +240,16 @@ class SuperMimicRunner:
     task_id: str,
     registry_name: str | None = None,
     device: str = "cuda:0",
+    sim_device: str | None = None,
   ):
+    """``device`` runs the learners, replay buffer and world model;
+    ``sim_device`` (default: ``device``) is where ``env`` was built."""
     self.env = env
     self.cfg = cfg
     self.task_id = task_id
     self.registry_name = registry_name
     self.device = device
+    self.sim_device = sim_device or device
 
     self._init_common()
     self._init_policy()
@@ -251,7 +258,7 @@ class SuperMimicRunner:
       run_name=cfg.run_name,
       num_envs=env.num_envs,
       max_episode_length=env.max_episode_length,
-      device=device,
+      device=self.sim_device,  # it only accumulates env outputs
     )
 
   def _init_common(self) -> None:
@@ -268,7 +275,8 @@ class SuperMimicRunner:
 
     self.action_manager = self.env.unwrapped.action_manager
     self.motion_cmd = self.env.unwrapped.command_manager.get_term("motion")
-    self.motion = self.motion_cmd.motion
+    # The env's clip, or a learner-device copy of it when the sim lives elsewhere.
+    self.motion = on_device(self.motion_cmd.motion, self.device)
 
     self.replay_buffer = ReplayBuffer(
       schema=self._buffer_schema(),
@@ -346,18 +354,19 @@ class SuperMimicRunner:
     """Step the env, write the transition to the replay buffer and queue
     ``actor_td`` for the actor-normalizer update."""
     motion_cmd = self.env.unwrapped.command_manager.get_term("motion")
-    motion_times = motion_cmd.time_steps.clone()
+    # Sim tensors cross to the learner device here (a no-op on one device).
+    motion_times = motion_cmd.time_steps.clone().to(self.device)
 
     raw_actions = actions.detach().clone()
-    prev_action = self.action_manager.action.clone()
+    prev_action = self.action_manager.action.clone().to(self.device)
 
-    next_obs, rewards, dones, extras = self.env.step(actions)
+    next_obs, rewards, dones, extras = self.env.step(actions.to(self.sim_device))
 
     truncated = extras.get(
       "time_outs",
-      torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.device),
-    )
-    terminated = dones.bool() & ~truncated
+      torch.zeros(self.env.num_envs, dtype=torch.bool, device=self.sim_device),
+    ).to(self.device)
+    terminated = dones.to(self.device).bool() & ~truncated
 
     fields: dict[str, torch.Tensor] = {
       "state": curr_states,
@@ -454,6 +463,7 @@ class SuperMimicRunner:
       task_specs=self._active_task_specs,
       history_length=self.cfg.history_length,
       termination_softness=self.cfg.termination_softness,
+      device=self.device,
     )
     if torch.cuda.is_available():
       self.wm_env.step = torch.compile(self.wm_env.step)
@@ -513,7 +523,9 @@ class SuperMimicRunner:
       frame_count=self.motion.time_step_total,
       num_envs=self.env.num_envs,
       max_step_reward=self.wm_env.max_step_reward,
-      device=self.device,
+      # It reads sim outputs and steers the sim's motion command (and keeps a
+      # float64 accumulator, which MPS lacks), so it lives with the sim.
+      device=self.sim_device,
     )
 
   def step(self) -> int:
@@ -523,7 +535,8 @@ class SuperMimicRunner:
       sim_actor_obs = obs["actor"].to(self.device)
 
       # Pre-step frames; env.step() advances time_steps in place.
-      motion_times = self.motion_cmd.time_steps.to(self.device).clone()
+      sim_motion_times = self.motion_cmd.time_steps.clone()
+      motion_times = sim_motion_times.to(self.device)
 
       rep_state = self._representation.represent(curr_states)
       aux_state = self._representation.extract_aux_state(curr_states)
@@ -544,19 +557,21 @@ class SuperMimicRunner:
         actor_td=actor_td,
         extra_fields=extra_fields,
       )
-      self._advance_sim_history(next_obs["actor"].to(self.device), dones)
+      self._advance_sim_history(
+        next_obs["actor"].to(self.device), dones.to(self.device)
+      )
       terminated = self.env.unwrapped.termination_manager.terminated
       self.logger.process_env_step(rewards, terminated, extras)
 
       if self._sampler is not None:
         # A failure on a step that also times out counts as the time-out.
         manager = self.env.unwrapped.termination_manager
-        truncated = manager.time_outs.to(self.device, torch.bool)
-        clip_end = manager.get_term("motion_end").to(self.device, torch.bool)
+        truncated = manager.time_outs.to(self.sim_device, torch.bool)
+        clip_end = manager.get_term("motion_end").to(self.sim_device, torch.bool)
         weights = self._sampler.record(
-          motion_times,
+          sim_motion_times,
           rewards,
-          terminated.to(self.device, torch.bool) & ~truncated,
+          terminated.to(self.sim_device, torch.bool) & ~truncated,
           clip_end,
           truncated & ~clip_end,
         )
