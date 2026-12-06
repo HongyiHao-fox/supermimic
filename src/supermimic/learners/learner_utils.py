@@ -1,3 +1,4 @@
+# Modified by Hongyi Hao, 2026: sync after an eager update on MPS so step timings are honest.
 """Shared learner utilities."""
 
 from __future__ import annotations
@@ -110,7 +111,12 @@ class CapturedUpdate:
   def __call__(self, inputs: TensorDict) -> dict[str, torch.Tensor]:
     state = self._state()
     if not state[0].is_cuda:
-      return self._fn(inputs)
+      outputs = self._fn(inputs)
+      if state[0].device.type == "mps":
+        # Like the CUDA replay below: finish the update before returning, so the
+        # caller's timers (and the next phase) do not absorb queued GPU work.
+        torch.mps.synchronize()
+      return outputs
     with torch.cuda.device(state[0].device):
       stream, pool = _capture_stream_and_pool(state[0].device)
       if self._inputs is None:
