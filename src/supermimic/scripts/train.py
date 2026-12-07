@@ -1,3 +1,4 @@
+# Modified by Hongyi Hao, 2026: --sim-device builds the env on its own device (default: --device).
 """Script to train World Model using SuperMimicRunner."""
 
 from __future__ import annotations
@@ -27,6 +28,9 @@ class TrainConfig:
   # Experiment & Environment
   num_envs: int = 4096
   device: str | None = None
+  sim_device: str | None = None
+  """Device for the mjlab env (default: ``device``). E.g. ``--sim-device cpu
+  --device mps`` simulates on the CPU and trains on the Apple GPU."""
   registry_name: str | None = "supermimic/wandb-registry-motions/lafan_run1_subject5"
   motion_file: str | None = None
 
@@ -56,6 +60,9 @@ def main() -> None:
   )
 
   device = setup_device(args.device)
+  sim_device = args.sim_device or device
+  if sim_device != device:
+    print(f"[INFO] Simulating on {sim_device}, learning on {device}")
   print(f"[INFO] Loading environment: {chosen_task}")
 
   if args.motion_file:
@@ -82,7 +89,7 @@ def main() -> None:
     "external" if args.runner.sampling_mode == "return" else args.runner.sampling_mode
   )
 
-  env = create_env(args.env, args.num_envs, device)
+  env = create_env(args.env, args.num_envs, sim_device)
 
   # Init Runner
   runner = SuperMimicRunner(
@@ -91,6 +98,7 @@ def main() -> None:
     task_id=chosen_task,
     registry_name=args.registry_name,
     device=device,
+    sim_device=sim_device,
   )
 
   runner.run()
