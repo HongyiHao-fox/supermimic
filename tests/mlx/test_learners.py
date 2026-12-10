@@ -39,6 +39,13 @@ from tests.mlx.helpers import (
   warm_normalizers,
 )
 
+# The weights after an update meet 1e-5; the weight *changes* are held to 1e-3.
+# Adam's first step is lr * g / (|g| + 1e-8), so an element whose gradient is below
+# that 1e-8 turns rounding in g into a different step. Measured: one or two such
+# elements (|g| of 3e-9 to 6e-9) make >99% of a layer's squared difference, at most
+# 7e-4; the elements with |g| > 1e-6 agree to 1e-6.
+UPDATE_RTOL = 1e-3
+
 # ---------------------------------------------------------------------------
 # World model
 # ---------------------------------------------------------------------------
@@ -90,7 +97,6 @@ def test_wm_loss_and_gradients(device):
   assert_close(got, loss)
   assert_close(got_mse, mse)
   want = {k: p.grad for k, p in dyn.named_parameters()}
-  print("wm grad err", max(rel_err(grads[k], want[k]) for k in want))
   assert_tree_close(grads, want)
 
 
@@ -107,8 +113,9 @@ def test_wm_update(device):
   params = m_learner.dynamics.params
   want = {k: p.detach() for k, p in dyn.named_parameters()}
   assert_tree_close(params, want)
-  errs = {k: rel_err(params[k] - to_mx(start[k]), want[k] - start[k]) for k in want}
-  print("wm update err", {k: f"{e:.1e}" for k, e in errs.items()})
+  for k in want:
+    err = rel_err(params[k] - to_mx(start[k]), want[k] - start[k])
+    assert err < UPDATE_RTOL, f"{k} update: {err:.1e}"
 
 
 def test_wm_update_normalization(device):
@@ -256,23 +263,16 @@ def test_policy_update(device, config, learner, monkeypatch):
     monkeypatch.setattr(m, "_draw_permutation", lambda n: to_mx(want["perm"], mx.int32))
   logs = m.update([{k: to_mx(v) for k, v in start.items()}])
 
-  assert set(logs) == set(want["logs"])
-  for k in logs:
-    print(
-      f"LOG {config} {learner} {device} {k} {rel_err(logs[k], want['logs'][k]):.1e}"
-    )
+  assert_tree_close(logs, want["logs"])
   trained = {"actor": m.actor_state.params}
   if learner == "actor-critic":
     trained["critic"] = m.critic_state.params
   for name, params in trained.items():
     new = {k: v.detach() for k, v in models[name].named_parameters()}
     assert_tree_close(params, new)
-    errs = {
-      k: rel_err(params[k] - to_mx(before[name][k]), new[k] - before[name][k])
-      for k in new
-    }
-    worst = max(errs, key=errs.get)
-    print(f"UPD {config} {learner} {device} {name} {errs[worst]:.1e} {worst}")
+    for k in new:
+      err = rel_err(params[k] - to_mx(before[name][k]), new[k] - before[name][k])
+      assert err < UPDATE_RTOL, f"{name} {k} update: {err:.1e}"
 
 
 def test_unused_encoder_is_left_alone(monkeypatch):
