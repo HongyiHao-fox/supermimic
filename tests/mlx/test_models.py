@@ -7,10 +7,16 @@ import pytest
 import torch
 from tensordict import TensorDict
 
+from supermimic.learners.learner_utils import build_optimizers
 from supermimic.mlx import models as mm
-from supermimic.mlx.bridge import load_module_state, module_state, to_mx
+from supermimic.mlx.bridge import load_module_state, module_state, to_mx, to_torch
 from supermimic.mlx.representation import GenCoordRepresentation
-from supermimic.models import Dynamics, MultiEncoderAE, _CudaGraphNormalization, build_mlp
+from supermimic.models import (
+  Dynamics,
+  MultiEncoderAE,
+  _CudaGraphNormalization,
+  build_mlp,
+)
 from supermimic.tasks.task_spec import TaskSpec
 from tests.mlx.helpers import (
   NUM_JOINTS,
@@ -58,20 +64,15 @@ def test_normalizer_forward_and_updates(device):
   gen = torch.Generator().manual_seed(1)
   norm = _CudaGraphNormalization(7)
   norm.train()
-  buffers = {k: to_mx(v) for k, v in norm.state_dict().items()}
+  buffers = {f"n.{k}": to_mx(v) for k, v in norm.state_dict().items()}
   for i in range(4):
     x = torch.randn(100 + i, 7, generator=gen) * (i + 1) + 3.0
     norm.update(x)
-    buffers.update(mm.normalizer_update(buffers, "", to_mx(x)) if False else {})
-    new = mm.normalizer_update(
-      {f"n.{k}": v for k, v in buffers.items()}, "n", to_mx(x)
-    )
-    buffers = {k[2:]: v for k, v in new.items()}
+    buffers = mm.normalizer_update(buffers, "n", to_mx(x))
     for k, v in norm.state_dict().items():
-      assert_close(buffers[k], v, what=k)
+      assert_close(buffers[f"n.{k}"], v, what=k)
   y = torch.randn(20, 7, generator=gen)
-  got = mm.normalize({f"n.{k}": v for k, v in buffers.items()}, "n", to_mx(y))
-  assert_close(got, norm(y))
+  assert_close(mm.normalize(buffers, "n", to_mx(y)), norm(y))
 
 
 def _dynamics(gen: torch.Generator):
@@ -92,7 +93,10 @@ def test_dynamics_forward_and_gradients(device):
   rep_state, aux = rep.represent(states), rep.extract_aux_state(states)
   action = torch.randn(128, NUM_JOINTS, generator=gen) * 0.5
   sim_ctx = torch.rand(128, 3, generator=gen)
-  w_aux, w_rep = torch.randn(128, 7, generator=gen), torch.randn(128, 81, generator=gen)
+  w_aux, w_rep = (
+    torch.randn(128, 7, generator=gen),
+    torch.randn(128, rep.rep_state_dim, generator=gen),
+  )
 
   t_action = action.clone().requires_grad_(True)
   next_aux, next_rep = dyn(rep_state, t_action, aux, sim_ctx)
@@ -195,8 +199,6 @@ def test_actor_update_normalization(device):
 
 def test_actor_muon_keys_match_build_optimizers():
   actor = _actor({"motion": 1.0, "velocity": 0.0})
-  from supermimic.learners.learner_utils import build_optimizers
-
   _, muon = build_optimizers([actor], 1e-3)
   ids = {id(p) for p in muon.param_groups[0]["params"]}
   want = {k for k, p in actor.named_parameters() if id(p) in ids}
@@ -210,4 +212,4 @@ def test_load_module_state_round_trip():
   params = {k: v * 2 for k, v in params.items()}
   load_module_state(actor, params, buffers)
   for k, p in actor.named_parameters():
-    assert torch.equal(p, torch.from_numpy(__import__("numpy").array(params[k])))
+    assert torch.equal(p, to_torch(params[k]))
