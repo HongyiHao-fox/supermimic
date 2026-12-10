@@ -141,6 +141,7 @@ class MultiEncoderAE:
     self.anchor = actor._anchor
     self.latent_bc_weight = float(actor.latent_bc_weight)
     self.history_length = actor.history_length
+    self.obs_dim = actor.obs_dim
 
   def slot_ranges(self, batch_size: int) -> list[tuple[int, int]]:
     return self._torch.slot_ranges(batch_size)

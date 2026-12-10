@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass, field
 
 import mlx.core as mx
 import numpy as np
 
 from supermimic.mlx.bridge import Params
+
+OptState = dict[str, Params]  # Adam moments "m" and "v", Muon momentum "muon"
 
 # torch.optim.Muon defaults (torch/optim/_muon.py).
 MUON_MOMENTUM = 0.95
@@ -107,19 +108,6 @@ def clip_grad_value(grads: Params, clip_value: float) -> Params:
   return {k: mx.clip(g, -clip_value, clip_value) for k, g in grads.items()}
 
 
-@dataclass
-class OptimizerState:
-  """Adam moments, Muon momentum buffers and the host-side step count."""
-
-  m: Params = field(default_factory=dict)
-  v: Params = field(default_factory=dict)
-  muon: Params = field(default_factory=dict)
-  step: int = 0
-
-  def arrays(self) -> dict[str, Params]:
-    return {"m": self.m, "v": self.v, "muon": self.muon}
-
-
 class Optimizers:
   """torch's ``build_optimizers`` pair over a parameter dict: Muon on
   ``muon_keys``, Adam on the other ``keys``. Keys outside ``keys`` are left as
@@ -139,18 +127,19 @@ class Optimizers:
     self.muon_keys = [k for k in keys if k in muon]
     self.lr = lr
     self.betas = betas
-    self.state = OptimizerState(
-      m={k: mx.zeros_like(params[k]) for k in self.adam_keys},
-      v={k: mx.zeros_like(params[k]) for k in self.adam_keys},
-      muon={k: mx.zeros_like(params[k]) for k in self.muon_keys},
-    )
+    self.step_count = 0
+    self.state: OptState = {
+      "m": {k: mx.zeros_like(params[k]) for k in self.adam_keys},
+      "v": {k: mx.zeros_like(params[k]) for k in self.adam_keys},
+      "muon": {k: mx.zeros_like(params[k]) for k in self.muon_keys},
+    }
 
   def next_scalars(self) -> dict[str, mx.array]:
     """Advance the step count; Adam's step-dependent scalars for this step,
     computed in double like torch's fused kernel and then narrowed."""
-    self.state.step += 1
+    self.step_count += 1
     beta1, beta2 = self.betas
-    step = self.state.step
+    step = self.step_count
     lr = _f32(self.lr)  # torch keeps Adam's lr as a float32 tensor
     return {
       "step_size": mx.array(lr / (1 - beta1**step)),
@@ -161,9 +150,9 @@ class Optimizers:
     self,
     params: Params,
     grads: Params,
-    state: dict[str, Params],
+    state: OptState,
     scalars: dict[str, mx.array],
-  ) -> tuple[Params, dict[str, Params]]:
+  ) -> tuple[Params, OptState]:
     """Pure update: ``(new_params, new_state)``; traceable by ``mx.compile``."""
     params = dict(params)
     m, v, muon = dict(state["m"]), dict(state["v"]), dict(state["muon"])

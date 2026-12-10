@@ -8,6 +8,8 @@ are trained) and ``buffers`` (normalizer statistics, action scale/offset).
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import mlx.core as mx
 import numpy as np
 import torch
@@ -28,6 +30,18 @@ def to_mx(x: torch.Tensor | np.ndarray, dtype: mx.Dtype | None = None) -> mx.arr
 
 def to_torch(x: mx.array, device: torch.device | str = "cpu") -> torch.Tensor:
   return torch.from_numpy(np.array(x, copy=True)).to(device)
+
+
+@dataclass
+class ModelState:
+  """One model's live state, shared by everything that trains or reads it."""
+
+  params: Params
+  buffers: Params
+
+  @staticmethod
+  def from_torch(module: nn.Module) -> ModelState:
+    return ModelState(*module_state(module))
 
 
 def module_state(module: nn.Module) -> tuple[Params, Params]:

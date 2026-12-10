@@ -6,7 +6,7 @@ through, so a whole imagined rollout is one traceable function.
 
 The torch env draws its noise with ``torch.rand_like`` inside: the velocity
 command jitter in ``_update_goal`` and, in proprio mode, the sensor jitter. Here
-the caller passes those U[0, 1) draws in (see :meth:`WorldModelEnv.noise_shapes`),
+the caller passes those U[0, 1) draws in (see :meth:`WorldModelEnv.draw_noise`),
 so the learners can draw them up front and the parity tests can feed both
 backends the same numbers.
 """
@@ -125,17 +125,20 @@ class WorldModelEnv:
   def proprio(self) -> bool:
     return self.representation.actor_obs_mode == "proprio"
 
-  def noise_shapes(self, batch: int, sensor_dim: int) -> dict[str, tuple[int, ...]]:
-    """U[0, 1) draws one ``reset`` or ``step`` consumes, by name. ``warm`` is
-    reset-only."""
+  def draw_noise(self, batch: int, sensor_dim: int, steps: int) -> list[Noise]:
+    """Fresh U[0, 1) draws for one rollout: ``reset``'s, then one per ``step``."""
     shapes: dict[str, tuple[int, ...]] = {
       f"goal_{task.name}": (batch, 3) for task in self.tasks
     }
     if self.proprio:
       shapes["sensor"] = (batch, sensor_dim)
-      if self.history_length > 1:
-        shapes["warm"] = (batch, self.history_length - 1, sensor_dim)
-    return shapes
+    reset_shapes = dict(shapes)
+    if self.history_length > 1:
+      reset_shapes["warm"] = (batch, self.history_length - 1, sensor_dim)
+    return [
+      {name: mx.random.uniform(shape=shape) for name, shape in group.items()}
+      for group in [reset_shapes] + [shapes] * steps
+    ]
 
   def reset(self, batch: dict[str, mx.array], noise: Noise) -> tuple[State, dict]:
     rep = self.representation

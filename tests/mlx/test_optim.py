@@ -72,7 +72,7 @@ def test_optimizer_steps(device, betas):
   assert muon_keys == ["3.weight", "6.weight"]
 
   gen = torch.Generator().manual_seed(4)
-  state = opt.state.arrays()
+  state = opt.state
   for i in range(5):
     grads = {
       k: torch.randn(p.shape, generator=gen) * 10.0 ** (-i) for k, p in start.items()
@@ -100,6 +100,6 @@ def test_keys_left_out_are_untouched(device):
   active = [k for k in params if k != "3.weight"]
   opt = mo.Optimizers(params, active, ["3.weight"], LR)
   grads = {k: mx.ones_like(v) for k, v in params.items()}
-  new, _ = opt.apply(params, grads, opt.state.arrays(), opt.next_scalars())
+  new, _ = opt.apply(params, grads, opt.state, opt.next_scalars())
   assert mx.array_equal(new["3.weight"], params["3.weight"])
   assert not mx.array_equal(new["0.weight"], params["0.weight"])
