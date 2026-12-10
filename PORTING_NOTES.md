@@ -12,7 +12,7 @@ Running log of the macOS port. Newest stage last.
 | mjlab | 1.6.0 (editable, `../mjlab_research`, unmodified) |
 | mujoco / mujoco-warp / warp-lang | 4.0.1 / 4.0.1 / 1.20.0 |
 | rsl-rl-lib / tensordict / tyro | 5.5.2 / 0.15.6 / 1.0.17 |
-| mlx | not installed yet (Stage 2) |
+| mlx | 0.32.5 (installed in Stage 2 with `pip install mlx==0.32.5`) |
 
 Env setup done in this port: `pip install "pytest>=9.0.2"` (it is in the repo's `dev`
 dependency group but was missing from the conda env).
@@ -319,3 +319,116 @@ fp32 mode a trustworthy parity reference for Stage 2.
   That is correct for the current tasks (both are static); a task that rewrote them
   during training would need a refresh.
 - `play.py` and `benchmark.py` still take a single device (not run in this stage).
+
+## Stage 2: the learning stack on MLX
+
+Branch `mlx-port`. **Result: `--runner.backend mlx` trains the gencoord task, and every
+parity check meets 1e-5 relative error, on MLX's CPU and GPU devices.** MaxCoord is
+refused with an error (a later phase). Training quality and speed are Stage 3.
+
+```bash
+WANDB_MODE=offline python src/supermimic/scripts/train.py SuperMimic-GenCoord-G1 \
+  --runner.backend mlx --env.seed 1 --num-envs 32 \
+  --motion-file ~/Desktop/Projects/motions/npz/run1_subject5.npz \
+  --runner.dynamics-hidden-dims "(512, 512)" --runner.actor-hidden-dims "(512, 256)" \
+  --runner.wm.batch-size 256 --runner.wm.num-batches 2 \
+  --runner.policy.batch-size 256 --runner.policy.horizon 16 \
+  --runner.replay-ratio 4 --runner.max-iterations 50 \
+  --runner.run-name mac_mlx_smoke
+```
+
+Do not pass `--device`: torch stays on the CPU and MLX picks the GPU.
+
+### Layout (`src/supermimic/mlx/`)
+
+| File | Mirrors |
+|---|---|
+| `bridge.py` | the torch CPU ↔ numpy ↔ `mx.array` boundary, for tensors and module state |
+| `math.py`, `fk.py` | the mjlab/supermimic quaternion helpers and forward kinematics in use |
+| `models.py` | MLP, `EmpiricalNormalization`, `Dynamics`, `MultiEncoderAE` |
+| `representation.py`, `motion.py` | `GenCoordRepresentation`, tracking reward, reference motion |
+| `world_model_env.py` | `WorldModelEnv` |
+| `optim.py`, `learners.py` | Adam + Muon + clipping; WM, BPTT and actor-critic learners |
+| `replay_buffer.py` | `ReplayBuffer`, `sample_start` |
+| `runner.py` | a `SuperMimicRunner` subclass: sim tensors in, actions out |
+
+Parameters are flat dicts keyed like the torch `state_dict`. The torch modules are still
+built first, so one seed gives the same initial weights on both backends, and MLX weights
+are copied back into them before each checkpoint: `play.py` and the ONNX export need no
+change. Random draws are made outside the compiled functions and passed in, which is what
+lets the tests give both backends the same draws.
+
+Upstream files changed: `supermimic_runner.py` (the `backend` option; existing code moved
+into `_init_wm_training`, `_init_policy_learner`, `_record_env_step`, `_sample_start`, plus
+an empty `_sync_checkpoint_modules`) and `train.py` (picks the runner). mlx is imported only
+for `--runner.backend mlx`; with mlx hidden, the 228 torch tests pass and `train.py` imports.
+
+### MLX behavior to know about
+
+- **fp32 matmuls are TF32 by default.** On this GPU they carry 7.7e-4 relative error against
+  float64; torch on CPU and MPS has 4e-7. `MLX_ENABLE_TF32=0` gives full fp32 at about twice
+  the matmul time. `supermimic.mlx` sets it to 0 unless it is already set, so runs compare
+  fairly with the MPS reference; set `MLX_ENABLE_TF32=1` to trade precision for speed.
+- **Gathers are not bounds-checked.** An out-of-range index crashes the process (CPU) or may
+  read garbage. The runner checks sim frame indices before they enter MLX.
+- **Compiled kernels can exceed Metal's buffer limit** (`Too many inputs/outputs fused`).
+  mjlab's per-component FK did; `fk.py` keeps vectors whole instead.
+- **GPU slice updates copy the whole array.** Buffer inserts run on MLX's CPU stream, where
+  they are in place (about 0.1 ms vs 2–4 ms per 0.6 GB field).
+- **`mlx.optimizers.Muon`/`Adam` are not torch's** (coupled weight decay and a different lr
+  scale; bias correction off), so `optim.py` implements torch's formulas.
+
+### Parity (`tests/mlx/`, 197 tests; both MLX devices; TF32 off)
+
+Relative Frobenius error per tensor against torch on the CPU, limit 1e-5.
+
+| Check | Worst error seen |
+|---|---|
+| WM env rollout, 12 steps: every obs, reward, termination probability | 7.7e-7 |
+| WM loss gradients | 9.8e-7 |
+| BPTT / actor-critic gradients, horizons 4–32 | 2.5e-6 |
+| Replay buffer windows, same random draws | exact |
+| Whole run vs torch CPU, 33 sim steps before the first update | 1.3e-4 (closed loop) |
+
+At horizon 32 torch's own fp32 gradients sit up to 2.5e-6 from float64, so MLX is at
+fp32's floor. Checks held to a looser bound, each justified in the test:
+
+- `rotation_error_magnitude` gradient near 180°: acos' diverges; torch's own fp32 is 7.8e-3
+  from float64 there (MLX 9.2e-3). Bound: 4× torch's own error.
+- The *change* in weights over an update: 1e-3 (1e-4 for the optimizer alone). The weights
+  themselves meet 1e-5. Adam's first step is `lr·g/(|g| + 1e-8)`, so an element with |g|
+  below 1e-8 turns rounding into a different step; one or two such elements are >99% of the
+  difference (at most 7e-4). Elements with |g| > 1e-6 agree to 1e-6.
+- Muon is compared with `Fp32NsMuon`, the fp32 Newton–Schulz reference, as agreed.
+
+Six deliberate bugs (clip-end hold, termination threshold, substep coefficient, velocity
+window, history padding, joint-limit weight) each made the rollout test fail or crash.
+
+### Runs
+
+- Smoke (above): completes; a repeat is bit-identical.
+- 43 updates (`--runner.replay-ratio 128`, seed 1): all finite. Last-10 means, MLX / torch
+  CPU with fp32 Muon: WM loss 1.15 / 1.24, imagined reward 0.57 / 0.47. The streams of replay
+  draws differ, as for CPU vs MPS.
+- Also trained: proprio + history 3 + 25% velocity slots (ONNX export included), and the
+  `bptt` learner (set in code; the CLI does not expose it).
+
+### Speed and memory, first look (untuned; one machine, single runs)
+
+| Policy update | Smoke size (256 × H16) | Full default size (4096 × H32) |
+|---|---|---|
+| Actor step | 278 ms | 2.7 s |
+| — with TF32 on | 281 ms | 1.7 s |
+| Critic fit (20 steps) | 29 ms | 260 ms |
+| Peak MLX memory | 0.4 GB | **37.5 GB** |
+
+In the 43-update run the steady policy update took 314 ms (torch CPU 479 ms) and the WM
+update 41 ms (torch CPU 38 ms). `mx.compile` halves the actor step (562 → 278 ms). The
+full-size row uses synthetic batches and the default network widths; with the replay buffer
+(about 2 GB) and the sim on top, it leaves little of the 48 GB free.
+
+### Known limitations
+
+- gencoord only.
+- `timed_train.py` patches the torch learners, so it does not time MLX runs yet.
+- `play.py` on an MLX checkpoint has not been run; the checkpoint test covers the weights.

@@ -1,8 +1,12 @@
 """Forward kinematics on ``mlx.core``.
 
-Added by Hongyi Hao, 2026. Runs mjlab's ``ForwardKinematics.__call__`` step for
-step on the constants (``consts``, ``col``) of a built torch instance, so it
+Added by Hongyi Hao, 2026. Follows mjlab's ``ForwardKinematics.__call__`` step
+by step on the constants (``consts``, ``col``) of a built torch instance, so it
 returns the same world-frame bodies and stays differentiable.
+
+mjlab runs the pass on per-component tensors to help torch's compiler fuse it.
+Here that form makes ``mx.compile`` fuse more arrays into one kernel than Metal
+has buffers for, so vectors and quaternions stay whole.
 """
 
 from __future__ import annotations
@@ -12,22 +16,25 @@ from typing import TYPE_CHECKING
 import mlx.core as mx
 
 from supermimic.mlx.bridge import to_mx
+from supermimic.mlx.math import cross, quat_apply
 
 if TYPE_CHECKING:
   from mjlab.utils.forward_kinematics import ForwardKinematics as TorchFK
 
-Vec = tuple[mx.array, ...]
-
 
 class ForwardKinematics:
   def __init__(self, fk: TorchFK):
-    # (depth, R, 18) step constants and (depth, R) joint columns per path step.
-    consts = to_mx(fk.consts)
-    cols = to_mx(fk.col).astype(mx.int32)
+    # Per path step, for the R returned bodies: the joint column, the hinge anchor
+    # and axis in the parent frame, the negated anchor in the step frame, the offset
+    # quaternion o, o * (0, axis), and qpos0.
+    consts = to_mx(fk.consts)  # (depth, R, 18)
+    cols = to_mx(fk.col, mx.int32)  # (depth, R)
     self.steps = [
-      (cols[d], [consts[d, :, k] for k in range(18)]) for d in range(consts.shape[0])
+      (cols[d], *mx.split(consts[d], [3, 6, 9, 13, 17], axis=-1))
+      for d in range(consts.shape[0])
     ]
     self.joint_names = list(fk.joint_names)
+    mx.eval(self.steps)  # constants of every compiled rollout
 
   def __call__(
     self,
@@ -38,71 +45,58 @@ class ForwardKinematics:
     root_ang_vel: mx.array,
     joint_vel: mx.array,
   ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Positions ``(..., R, 3)``, quaternions ``(..., R, 4)``, linear and angular
+    velocities ``(..., R, 3)`` of the bodies, in the world frame."""
+    # Steps without a hinge read the zero pad after the J joints.
     pad = [(0, 0)] * (joint_pos.ndim - 1) + [(0, 1)]
     joint_pos, joint_vel = mx.pad(joint_pos, pad), mx.pad(joint_vel, pad)
-    zero, one = mx.array(0.0), mx.array(1.0)
-    pos = lin = ang = (zero, zero, zero)
-    quat = (one, zero, zero, zero)
-    for col, c in self.steps:
-      half = (mx.take(joint_pos, col, axis=-1) - c[17]) / 2
-      anchor = _add(pos, _rotate(quat, tuple(c[:3])))
-      qd = mx.take(joint_vel, col, axis=-1)
-      twist = tuple(a * qd for a in _rotate(quat, tuple(c[3:6])))
-      cos_h, sin_h = mx.cos(half), mx.sin(half)
-      turn = tuple(
-        cos_h * o + sin_h * t for o, t in zip(c[9:13], c[13:17], strict=True)
-      )
-      quat = _mul(quat, turn)
-      pos = _add(anchor, _rotate(quat, tuple(c[6:9])))
-      ang = _add(ang, twist)
-      lin = _add(lin, _cross(anchor, twist))
+    shape = (*joint_pos.shape[:-1], self.steps[0][0].shape[0])
+    pos = lin = ang = mx.zeros((*shape, 3))
+    quat = mx.broadcast_to(mx.array([1.0, 0.0, 0.0, 0.0]), (*shape, 4))
+    for (
+      col,
+      parent_anchor,
+      parent_axis,
+      neg_anchor,
+      offset,
+      turned,
+      qpos0,
+    ) in self.steps:
+      half = (mx.take(joint_pos, col, axis=-1)[..., None] - qpos0) / 2
+      # The hinge anchor and twist in the root frame, from the parent's pose.
+      anchor = pos + _rotate(quat, parent_anchor)
+      rate = mx.take(joint_vel, col, axis=-1)[..., None]
+      twist = _rotate(quat, parent_axis) * rate
+      quat = _mul(quat, mx.cos(half) * offset + mx.sin(half) * turned)
+      pos = anchor + _rotate(quat, neg_anchor)
+      ang = ang + twist
+      lin = lin + cross(anchor, twist)
 
-    rq = root_quat[..., None, :]
-    w, x, y, z = (rq[..., i] for i in range(4))
-    norm = mx.sqrt(w * w + x * x + y * y + z * z)
-    root = (w / norm, x / norm, y / norm, z / norm)
-
-    def split(v: mx.array) -> Vec:
-      v = v[..., None, :]
-      return (v[..., 0], v[..., 1], v[..., 2])
-
-    pos = _rotate(root, pos)
-    ang = _add(split(root_ang_vel), _rotate(root, ang))
-    lin = _add(split(root_lin_vel), _rotate(root, lin))
-    lin = _add(lin, _cross(ang, pos))
-    pos = _add(split(root_pos), pos)
-    quat_w = _mul(root, quat)
-    return (
-      mx.stack(pos, -1),
-      mx.stack(quat_w, -1),
-      mx.stack(lin, -1),
-      mx.stack(ang, -1),
-    )
+    root = root_quat / mx.sqrt(mx.square(root_quat).sum(-1, keepdims=True))
+    root = mx.broadcast_to(root[..., None, :], (*shape, 4))
+    pos = quat_apply(root, pos)
+    ang = root_ang_vel[..., None, :] + quat_apply(root, ang)
+    lin = root_lin_vel[..., None, :] + quat_apply(root, lin)
+    lin = lin + cross(ang, pos)
+    pos = root_pos[..., None, :] + pos
+    return pos, _mul(root, quat), lin, ang
 
 
-def _add(a: Vec, b: Vec) -> Vec:
-  return tuple(x + y for x, y in zip(a, b, strict=True))
+def _rotate(q: mx.array, v: mx.array) -> mx.array:
+  """Constant vectors ``v`` (R, 3), turned by unit quaternions ``q`` (..., R, 4)."""
+  return quat_apply(q, mx.broadcast_to(v, (*q.shape[:-1], 3)))
 
 
-def _cross(a: Vec, b: Vec) -> Vec:
-  return (
-    a[1] * b[2] - a[2] * b[1],
-    a[2] * b[0] - a[0] * b[2],
-    a[0] * b[1] - a[1] * b[0],
-  )
-
-
-def _rotate(q: Vec, v: Vec) -> Vec:
-  t = tuple(2 * x for x in _cross(q[1:], v))
-  return _add(_add(v, tuple(q[0] * x for x in t)), _cross(q[1:], t))
-
-
-def _mul(a: Vec, b: Vec) -> Vec:
-  aw, ax, ay, az = a
-  bw, bx, by, bz = b
-  return (
-    aw * bw - ax * bx - ay * by - az * bz,
-    aw * bx + ax * bw + ay * bz - az * by,
-    aw * by - ax * bz + ay * bw + az * bx,
-    aw * bz + ax * by - ay * bx + az * bw,
+def _mul(a: mx.array, b: mx.array) -> mx.array:
+  """The Hamilton product, in mjlab's forward-kinematics form."""
+  aw, ax, ay, az = (a[..., i] for i in range(4))
+  bw, bx, by, bz = (b[..., i] for i in range(4))
+  return mx.stack(
+    [
+      aw * bw - ax * bx - ay * by - az * bz,
+      aw * bx + ax * bw + ay * bz - az * by,
+      aw * by - ax * bz + ay * bw + az * bx,
+      aw * bz + ax * by - ay * bx + az * bw,
+    ],
+    axis=-1,
   )

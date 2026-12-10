@@ -47,6 +47,8 @@ class Motion:
       to_mx(torch.cat(p).cpu()) for p in zip(*parts, strict=True)
     )
 
+    mx.eval(list(vars(self).values()))
+
   def body_state(
     self, frames: mx.array
   ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
