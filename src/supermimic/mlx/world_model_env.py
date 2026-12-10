@@ -154,7 +154,7 @@ class WorldModelEnv:
     self._update_goal(state, noise)
     if self.history_length > 1:
       state["past"] = self._warmstart_past_sensors(batch, noise["warm"])
-    state["latest"] = self._synth_sensor(state, noise)
+    state["latest"] = self._synth_sensor(state, noise)[:, None]
     return state, self.get_observations(state)
 
   def step(
@@ -193,14 +193,12 @@ class WorldModelEnv:
     }
     self._update_goal(new, noise)
     if self.history_length > 1:
-      new["past"] = mx.concatenate(
-        [state["past"][:, 1:], state["latest"][:, None]], axis=1
-      )
-    new["latest"] = self._synth_sensor(new, noise)
+      new["past"] = mx.concatenate([state["past"][:, 1:], state["latest"]], axis=1)
+    new["latest"] = self._synth_sensor(new, noise)[:, None]
     return new, self.get_observations(new), rewards, term_prob
 
   def get_observations(self, state: State) -> dict[str, mx.array]:
-    history = state["latest"][:, None]
+    history = state["latest"]
     if self.history_length > 1:
       history = mx.concatenate([state["past"], history], axis=1)
     critic = mx.concatenate([state["rep"], state["wm_goal"], state["sim_ctx"]], axis=-1)

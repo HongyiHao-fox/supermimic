@@ -95,12 +95,21 @@ class MlxSuperMimicRunner(SuperMimicRunner):
     args = self._mx_actor, self._actor_state
     if isinstance(cfg.policy, ActorCriticPolicyLearnerCfg):
       learner: BpttPolicyLearner = ActorCriticPolicyLearner(
-        *args, self._critic_state, self._dynamics_state, self._mx_wm_env, cfg.policy
+        *args,
+        self._critic_state,
+        self._dynamics_state,
+        self._mx_wm_env,
+        cfg.policy,
+        cfg.mlx_grad_checkpoint,
       )
       self.policy_learner = _Learner(learner.update, actor, critic)
     else:
       learner = BpttPolicyLearner(
-        *args, self._dynamics_state, self._mx_wm_env, cfg.policy
+        *args,
+        self._dynamics_state,
+        self._mx_wm_env,
+        cfg.policy,
+        cfg.mlx_grad_checkpoint,
       )
       self.policy_learner = _Learner(learner.update, actor)
     self._torch_actor, self._torch_critic = actor, critic

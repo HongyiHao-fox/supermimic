@@ -1,4 +1,4 @@
-# Modified by Hongyi Hao, 2026: optional separate sim device (e.g. sim on cpu, learners on mps), opt-in fp32 Muon Newton-Schulz, and the backend option with the hooks the MLX runner overrides.
+# Modified by Hongyi Hao, 2026: optional separate sim device (e.g. sim on cpu, learners on mps), opt-in fp32 Muon Newton-Schulz, the backend option with the hooks the MLX runner overrides, and a local run_config.json and metrics.jsonl for each run.
 from __future__ import annotations
 
 import time
@@ -26,6 +26,7 @@ from supermimic.models import Dynamics, MultiEncoderAE, build_mlp
 from supermimic.replay_buffer import FieldSpec, ReplayBuffer
 from supermimic.representations import StateRepresentation, create_representation
 from supermimic.runners.exporter import export_actor_as_onnx
+from supermimic.runners.local_run import save_run_config
 from supermimic.runners.reset_sampling import ReturnSampler, ReturnSamplerCfg
 from supermimic.sim_context import SimContext
 from supermimic.tasks.task_spec import (
@@ -89,6 +90,9 @@ class SuperMimicRunnerCfg:
   backend: Literal["torch", "mlx"] = "torch"
   """Learning stack: torch, or MLX on Apple silicon (gencoord only; the sim and
   everything else in torch then run on the CPU)."""
+  mlx_grad_checkpoint: bool = False
+  """MLX only: recompute each imagined step in the policy's backward pass instead
+  of storing it. Same gradients, about a tenth of the memory, 30-40% slower."""
   muon_ns_fp32: bool = False
   """Run Muon's Newton-Schulz orthogonalization in float32 instead of torch's
   bfloat16 (slow on CPUs). Off by default, which keeps torch.optim.Muon as is."""
@@ -629,6 +633,9 @@ class SuperMimicRunner:
 
   def run(self) -> None:
     log_dir = self._create_log_dir()
+    motion_file = self.motion_cmd.cfg.motion_file
+    save_run_config(log_dir, self.task_id, asdict(self.cfg), motion_file)
+    self.logger.metrics_path = log_dir / "metrics.jsonl"
     self._init_wandb(log_dir)
 
     self.env.reset()

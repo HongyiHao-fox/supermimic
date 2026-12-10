@@ -162,12 +162,16 @@ class BpttPolicyLearner:
     dynamics: ModelState,
     wm_env: WorldModelEnv,
     cfg: BpttPolicyLearnerCfg,
+    grad_checkpoint: bool = False,
   ):
+    """``grad_checkpoint`` recomputes each imagined step in the backward pass
+    instead of storing it: the same gradients in far less memory, but slower."""
     self.actor = actor
     self.actor_state = actor_state
     self.dynamics = dynamics
     self.wm_env = wm_env
     self.cfg = cfg
+    self.grad_checkpoint = grad_checkpoint
     params = actor_state.params
     self.actor_optimizers = Optimizers(
       params,
@@ -220,21 +224,37 @@ class BpttPolicyLearner:
     """``(loss, mean return, last step's mean BC loss, detached rollout)``."""
     cfg, env = self.cfg, self.wm_env
     dyn = frozen["dyn_params"], frozen["dyn_buffers"]
-    state, obs = env.reset(start, noise[0])
-    ret: mx.array | float = 0.0
-    aux_loss: mx.array | float = 0.0
-    survival: mx.array | float = 1.0
-    critic_obs, rewards, dones = [], [], []
-    for t in range(cfg.horizon):
+
+    def imagine(params: Params, state: dict, totals: tuple, noise_t: Noise, t: int):
+      # mx.checkpoint constrains this function: it differentiates every input, and
+      # gather refuses indices; and it drops gradients, without an error, if two
+      # outputs are the same array (so obs is not returned: state holds its goals).
+      state = state | {"motion_times": mx.stop_gradient(state["motion_times"])}
+      ret, aux_loss, survival = totals
+      obs = env.get_observations(state)
       actions, step_aux = self.actor(params, frozen["actor_buffers"], obs, True)
-      critic_obs.append(obs["critic"])
-      state, obs, reward, term_prob = env.step(*dyn, state, actions, noise[t + 1])
-      rewards.append(reward)
-      dones.append(term_prob)
+      state, _, reward, term_prob = env.step(*dyn, state, actions, noise_t)
       ret = ret + cfg.gamma**t * survival * reward
       aux_loss = aux_loss + step_aux
       if cfg.survival_masking:
         survival = survival * (1 - term_prob)
+      return state, (ret, aux_loss, survival), reward, term_prob, step_aux
+
+    if self.grad_checkpoint:
+      imagine = mx.checkpoint(imagine)
+    state, obs = env.reset(start, noise[0])
+    batch = start["state"].shape[0]
+    totals = mx.zeros((batch,)), mx.zeros((batch,)), mx.ones((batch,))
+    critic_obs, rewards, dones = [], [], []
+    for t in range(cfg.horizon):
+      critic_obs.append(obs["critic"])
+      state, totals, reward, term_prob, step_aux = imagine(
+        params, state, totals, noise[t + 1], t
+      )
+      obs = env.get_observations(state)
+      rewards.append(reward)
+      dones.append(term_prob)
+    ret, aux_loss, survival = totals
     ret = ret + self._bootstrap(frozen, obs["critic"], survival, term_prob)
     loss = (-ret + aux_loss).mean()
     rollout = {
@@ -272,8 +292,9 @@ class ActorCriticPolicyLearner(BpttPolicyLearner):
     dynamics: ModelState,
     wm_env: WorldModelEnv,
     cfg: ActorCriticPolicyLearnerCfg,
+    grad_checkpoint: bool = False,
   ):
-    super().__init__(actor, actor_state, dynamics, wm_env, cfg)
+    super().__init__(actor, actor_state, dynamics, wm_env, cfg, grad_checkpoint)
     self.critic_state = critic_state
     self._v_max = wm_env.max_step_reward / (1 - cfg.gamma)
     params = critic_state.params

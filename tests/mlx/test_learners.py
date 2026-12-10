@@ -148,7 +148,9 @@ class PolicySetup:
   m_learner: ml.BpttPolicyLearner
 
 
-def _policy_setup(config: str, cfg: BpttPolicyLearnerCfg) -> PolicySetup:
+def _policy_setup(
+  config: str, cfg: BpttPolicyLearnerCfg, grad_checkpoint: bool = False
+) -> PolicySetup:
   kw = CONFIGS[config]
   s = make_wm_setup(**kw)
   mix = 0.75 if kw["velocity"] else 1.0
@@ -172,11 +174,19 @@ def _policy_setup(config: str, cfg: BpttPolicyLearnerCfg) -> PolicySetup:
   if isinstance(cfg, ActorCriticPolicyLearnerCfg):
     learner = ActorCriticPolicyLearner(actor, critic, s.env, cfg, muon_ns_fp32=True)
     m_learner = ml.ActorCriticPolicyLearner(
-      m_actor, a_state, ModelState.from_torch(critic), dyn, s.m_env, cfg
+      m_actor,
+      a_state,
+      ModelState.from_torch(critic),
+      dyn,
+      s.m_env,
+      cfg,
+      grad_checkpoint,
     )
   else:
     learner = BpttPolicyLearner(actor, s.env, cfg, muon_ns_fp32=True)
-    m_learner = ml.BpttPolicyLearner(m_actor, a_state, dyn, s.m_env, cfg)
+    m_learner = ml.BpttPolicyLearner(
+      m_actor, a_state, dyn, s.m_env, cfg, grad_checkpoint
+    )
   return PolicySetup(s, actor, critic, learner, m_learner)
 
 
@@ -221,14 +231,16 @@ def _torch_update(p: PolicySetup, start: dict, monkeypatch) -> dict:
   return caught
 
 
+@pytest.mark.parametrize("checkpoint", [False, True], ids=["stored", "recomputed"])
 @pytest.mark.parametrize("masking", [True, False], ids=["masked", "unmasked"])
 @pytest.mark.parametrize("horizon", [4, 32])
 @pytest.mark.parametrize("learner", ["bptt", "actor-critic"])
 @pytest.mark.parametrize("config", sorted(CONFIGS))
 def test_policy_loss_and_gradients(
-  device, config, learner, horizon, masking, monkeypatch
+  device, config, learner, horizon, masking, checkpoint, monkeypatch
 ):
-  p = _policy_setup(config, _cfg(learner, horizon, survival_masking=masking))
+  cfg = _cfg(learner, horizon, survival_masking=masking)
+  p = _policy_setup(config, cfg, checkpoint)
   start = make_start(p.wm, BATCH)
   want = _torch_update(p, start, monkeypatch)
 
@@ -242,12 +254,13 @@ def test_policy_loss_and_gradients(
   assert_tree_close({k: grads[k] for k in active}, want["grads"])
 
 
+@pytest.mark.parametrize("checkpoint", [False, True], ids=["stored", "recomputed"])
 @pytest.mark.parametrize("learner", ["bptt", "actor-critic"])
 @pytest.mark.parametrize("config", sorted(CONFIGS))
-def test_policy_update(device, config, learner, monkeypatch):
+def test_policy_update(device, config, learner, checkpoint, monkeypatch):
   """``update`` end to end, compiled: the logs, the actor after its step and the
   critic after its 20."""
-  p = _policy_setup(config, _cfg(learner, 16))
+  p = _policy_setup(config, _cfg(learner, 16), checkpoint)
   models = {"actor": p.actor, "critic": p.critic}
   before = {
     n: {k: v.detach().clone() for k, v in m.named_parameters()}
