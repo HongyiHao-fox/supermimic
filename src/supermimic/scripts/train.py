@@ -1,4 +1,4 @@
-# Modified by Hongyi Hao, 2026: --sim-device builds the env on its own device (default: --device).
+# Modified by Hongyi Hao, 2026: --sim-device builds the env on its own device (default: --device); --runner.backend mlx trains with MLX.
 """Script to train World Model using SuperMimicRunner."""
 
 from __future__ import annotations
@@ -59,6 +59,15 @@ def main() -> None:
     config=mjlab.TYRO_FLAGS,
   )
 
+  runner_cls = SuperMimicRunner
+  if args.runner.backend == "mlx":
+    if args.device not in (None, "cpu") or args.sim_device not in (None, "cpu"):
+      raise SystemExit("--runner.backend mlx runs torch on the CPU: drop --device")
+    # Optional dependency, Apple silicon only.
+    from supermimic.mlx.runner import MlxSuperMimicRunner
+
+    args.device, runner_cls = "cpu", MlxSuperMimicRunner
+
   device = setup_device(args.device)
   sim_device = args.sim_device or device
   if sim_device != device:
@@ -92,7 +101,7 @@ def main() -> None:
   env = create_env(args.env, args.num_envs, sim_device)
 
   # Init Runner
-  runner = SuperMimicRunner(
+  runner = runner_cls(
     env=env,
     cfg=args.runner,
     task_id=chosen_task,
