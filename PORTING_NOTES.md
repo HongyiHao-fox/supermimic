@@ -432,3 +432,84 @@ full-size row uses synthetic batches and the default network widths; with the re
 - gencoord only.
 - `timed_train.py` patches the torch learners, so it does not time MLX runs yet.
 - `play.py` on an MLX checkpoint has not been run; the checkpoint test covers the weights.
+
+## Stage 3: training for real on MLX
+
+**Result: the MLX run learns the 4-minute motion in about 2 hours, and MLX trains 2.1×
+faster than torch on MPS at the same settings.** Tests: **502 passed** (242 with mlx hidden).
+
+Config (both backends): 256 envs, dynamics 1024×3, actor 1024/512/256, WM 2 × 1024 windows,
+policy 1024 × H24, `--runner.replay-ratio 32` (one update per two sim steps), seed 1. MPS
+adds `--sim-device cpu --device mps --runner.muon-ns-fp32 True`; MLX adds `--runner.backend mlx`.
+TF32 off.
+
+### MLX vs MPS, 4,000 iterations
+
+| | MLX | torch on MPS |
+|---|---|---|
+| Wall time | **20.7 min** | 44.3 min |
+| Per iteration (median) | **310 ms** | 659 ms |
+| — simulation and the actor's forward pass | 88 ms | 98 ms |
+| — world-model update | 40 ms | 56 ms |
+| — policy update | 183 ms | 506 ms |
+| Peak memory footprint (`/usr/bin/time -l`) | 6.1 GB (resumed run, 200 iterations) | 5.7 GB |
+| Evaluation: no fall in 10 s | 85.6% | 80.4% |
+| Evaluation: normalized return | 0.637 | 0.580 |
+| Evaluation: body position error | 5.7 cm | 6.5 cm |
+| Evaluation: joint RMS error | 0.178 rad | 0.163 rad |
+
+![MLX vs MPS curves](docs/porting/stage3_mlx_vs_mps.png)
+
+The evaluations are 1,024 rollouts from random frames (seeds 1 and 2). One training run per
+backend, and the streams of replay draws differ, so the evaluation gap may be noise. During
+part of the MPS run a viewer and short tests also ran; they slowed it by about 2%.
+
+### The long MLX run
+
+| Iteration | No fall in 10 s | Normalized return | Body position | Root position | Joint RMS |
+|---|---|---|---|---|---|
+| 4,000 | 85.6% | 0.637 | 5.7 cm | 64 cm | 0.178 rad |
+| 22,000 | 98.6% | 0.829 | 4.3 cm | 28 cm | 0.091 rad |
+| 38,000 | 98.3% | 0.835 | 4.1 cm | 29 cm | 0.093 rad |
+
+Flat after about 22,000 iterations (about 2 hours). On a 20 W charger the battery drained and
+training slowed 3×; a 140 W charger fixed it.
+
+### Memory: `--runner.mlx-grad-checkpoint`
+
+Recomputes each imagined step in the backward pass. Full default size (4096 × H32): 37.5 GB →
+4.0 GB, 2.7 s → 3.4 s per actor step, gradients equal to 1e-7. `mx.checkpoint` has two traps:
+it differentiates every input (so integer indices need `mx.stop_gradient`), and **it silently
+drops gradients when two outputs are the same array**.
+
+### Simulation speed
+
+The CPU sim tops out near 3,000 transitions/s at any env count (32 envs 14.7 ms/step, 256:
+86.6, 1024: 327, 2048: 673), so more than 256 envs buys nothing.
+
+### Local runs, without a W&B login
+
+- Each run writes `run_config.json` and `metrics.jsonl` next to its checkpoints.
+- `scripts/evaluate.py --log-dir DIR`: headless evaluation. `scripts/plot_training.py DIR...`:
+  curves. `scripts/play.py TASK --log-dir DIR`: the viewer.
+- **Fixed upstream hang:** an offline run blocked at its second checkpoint, because pruning old
+  artifacts calls `wandb.Api()`, which asks for a login on the terminal.
+
+### Stopping and resuming
+
+Ctrl-C (or `kill`) saves and stops; `train.py TASK --resume DIR` continues in the same log dir.
+Each save also writes `resume.pt` atomically: weights, optimizer state, reset-sampler state and
+counters. The settings come from `run_config.json`; options given with `--resume` override
+them. Of the `--env` options only the seed is kept.
+
+- The replay buffer is not saved (2 GB at full size). A resumed run refills it first: 1,000
+  iterations without training, about 90 s at 256 envs.
+- Resumed runs are not bit-identical to uninterrupted ones: the sim restarts its episodes.
+- W&B gets a new run.
+- Checked end to end on MLX, MPS and CPU. Not checked on CUDA.
+
+### Known limitations
+
+- CUDA is untested throughout (no NVIDIA GPU here).
+- One motion and one seed; evaluation has no pushes or sensor noise.
+- `timed_train.py` still does not time MLX runs; `metrics.jsonl` has the per-phase times.

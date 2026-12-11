@@ -138,13 +138,15 @@ def test_rows_after_the_save_are_dropped(tmp_path):
   assert [json.loads(x)["it"] for x in path.read_text().splitlines()] == [0, 1]
 
 
-def test_the_first_ctrl_c_asks_and_the_second_interrupts():
+def test_the_first_ctrl_c_asks_and_a_later_one_interrupts():
   before = signal.getsignal(signal.SIGINT)
   stop = StopRequest()
   try:
     assert not stop.requested
-    os.kill(os.getpid(), signal.SIGINT)
-    assert stop.requested
+    for _ in range(2):  # the same key press, delivered twice
+      os.kill(os.getpid(), signal.SIGINT)
+      assert stop.requested
+    stop._time -= 2.0
     with pytest.raises(KeyboardInterrupt):
       os.kill(os.getpid(), signal.SIGINT)
   finally:
@@ -163,13 +165,20 @@ def test_kill_also_asks():
 
 def test_the_buffer_is_refilled_to_what_the_run_had():
   steps = []
+  ages, logged_ages = torch.zeros(64, dtype=torch.long), torch.zeros(64)
   runner = SimpleNamespace(
-    cfg=SimpleNamespace(buffer_size=10), step=lambda: steps.append(1) or 4
+    cfg=SimpleNamespace(buffer_size=10),
+    env=SimpleNamespace(episode_length_buf=ages, max_episode_length=500),
+    logger=SimpleNamespace(cur_episode_length=logged_ages),
+    step=lambda: steps.append(1) or 4,
   )
   assert SuperMimicRunner._refill_buffer(runner, 0) == 0
+  assert not ages.any()  # a fresh run starts as it always did
   assert SuperMimicRunner._refill_buffer(runner, 3) == 12
   assert SuperMimicRunner._refill_buffer(runner, 500) == 40
   assert len(steps) == 13
+  assert len(ages.unique()) > 32 and ages.max() < 500
+  assert torch.equal(ages, logged_ages.long())
 
 
 def test_a_resumed_runs_settings_are_the_saved_ones(tmp_path):

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import time
 from pathlib import Path
 from typing import Any
 
@@ -59,17 +60,23 @@ def drop_rows_from(metrics_path: Path, it: int) -> None:
 
 class StopRequest:
   """Turns the first Ctrl-C (or ``kill``) into ``requested``, which the training
-  loop checks after each step to save and stop. A second one stops at once."""
+  loop checks after each step to save and stop. A later one stops at once."""
 
   def __init__(self) -> None:
     self.requested = False
+    self._time = 0.0
     signals = (signal.SIGINT, signal.SIGTERM)
     self._previous = {s: signal.signal(s, self._handle) for s in signals}
 
   def _handle(self, signum: int, frame: Any) -> None:
-    del signum, frame
-    self.requested = True
-    self.restore()
+    del frame
+    if self.requested:
+      # A launcher may pass on the Ctrl-C that the terminal also sent here.
+      if time.monotonic() - self._time > 1.0:
+        self.restore()
+        signal.raise_signal(signum)
+      return
+    self.requested, self._time = True, time.monotonic()
     # Not print(): the signal may have interrupted one.
     os.write(2, b"\n[INFO] Saving and stopping (Ctrl-C again: stop without saving)\n")
 

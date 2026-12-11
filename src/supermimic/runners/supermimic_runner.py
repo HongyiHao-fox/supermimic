@@ -717,8 +717,14 @@ class SuperMimicRunner:
     """Step the env without training until the replay buffer holds what a run of
     ``num_steps`` steps had in it. Returns the number of transitions."""
     num_steps = min(num_steps, self.cfg.buffer_size)
-    if num_steps:
-      print(f"[INFO] Refilling the replay buffer ({num_steps} steps)...")
+    if num_steps == 0:
+      return 0
+    print(f"[INFO] Refilling the replay buffer ({num_steps} steps)...")
+    # All envs were just reset together. Spread their time-outs, or a policy that
+    # rarely falls would keep them in step.
+    ages = torch.randint_like(self.env.episode_length_buf, self.env.max_episode_length)
+    self.env.episode_length_buf[:] = ages
+    self.logger.cur_episode_length[:] = ages
     return sum(self.step() for _ in range(num_steps))
 
   def run(self, resume_from: Path | None = None) -> None:
