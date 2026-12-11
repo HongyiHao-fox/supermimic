@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
+from typing import Any
 
 import mlx.core as mx
 import numpy as np
 
-from supermimic.mlx.bridge import Params
+from supermimic.mlx.bridge import Params, to_mx, to_torch
 
 OptState = dict[str, Params]  # Adam moments "m" and "v", Muon momentum "muon"
 
@@ -133,6 +134,21 @@ class Optimizers:
       "v": {k: mx.zeros_like(params[k]) for k in self.adam_keys},
       "muon": {k: mx.zeros_like(params[k]) for k in self.muon_keys},
     }
+
+  def state_dict(self) -> dict[str, Any]:
+    """The step count and moments, as torch tensors, to resume training from."""
+    state = {
+      name: {k: to_torch(x) for k, x in moments.items()}
+      for name, moments in self.state.items()
+    }
+    return {"step_count": self.step_count, "state": state}
+
+  def load_state_dict(self, saved: dict[str, Any]) -> None:
+    for name, moments in self.state.items():
+      if saved["state"][name].keys() != moments.keys():
+        raise ValueError(f"the saved {name} state is for other parameters")
+      self.state[name] = {k: to_mx(x) for k, x in saved["state"][name].items()}
+    self.step_count = saved["step_count"]
 
   def next_scalars(self) -> dict[str, mx.array]:
     """Advance the step count; Adam's step-dependent scalars for this step,

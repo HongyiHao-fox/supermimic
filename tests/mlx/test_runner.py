@@ -94,6 +94,25 @@ def test_checkpoints_hold_the_mlx_weights():
     assert_tree_close(want, module.state_dict(), rtol=0.0)
 
 
+def test_loaded_checkpoints_reach_mlx():
+  """Resuming loads the torch modules; what MLX trains must follow, in place, since
+  the learners hold the same ``ModelState`` objects."""
+  s = make_wm_setup()
+  modules = [s.dynamics, _actor(s), build_mlp(4, (8, 8), 1)]
+  states = [ModelState.from_torch(module) for module in modules]
+  runner = MlxSuperMimicRunner.__new__(MlxSuperMimicRunner)
+  runner._dynamics, runner._torch_actor, runner._torch_critic = modules
+  runner._dynamics_state, runner._actor_state, runner._critic_state = states
+  with torch.no_grad():
+    for module in modules:
+      for p in module.parameters():
+        p.mul_(1.5)
+  runner._load_checkpoint_modules()
+  assert [runner._dynamics_state, runner._actor_state, runner._critic_state] == states
+  for module, state in zip(modules, states, strict=True):
+    assert_tree_close(state.params | state.buffers, module.state_dict(), rtol=0.0)
+
+
 def test_maxcoord_is_refused():
   cfg = SimpleNamespace(representation="maxcoord")
   with pytest.raises(NotImplementedError, match="gencoord"):

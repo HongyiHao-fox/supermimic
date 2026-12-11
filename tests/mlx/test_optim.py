@@ -103,3 +103,36 @@ def test_keys_left_out_are_untouched(device):
   new, _ = opt.apply(params, grads, opt.state, opt.next_scalars())
   assert mx.array_equal(new["3.weight"], params["3.weight"])
   assert not mx.array_equal(new["0.weight"], params["0.weight"])
+
+
+def test_resuming_continues_the_same_updates(device, tmp_path):
+  """Saved and reloaded through a file, the optimizer state gives the updates it
+  would have given anyway."""
+  torch.manual_seed(6)
+  net = build_mlp(6, (8, 8), 3)
+  start, _ = module_state(net)
+
+  def make():
+    return mo.Optimizers(start, start, ["3.weight"], LR)
+
+  def train(opt, params, steps):
+    for i in steps:
+      grads = {
+        k: mx.random.normal(v.shape, key=mx.random.key(i)) for k, v in start.items()
+      }
+      params, opt.state = opt.apply(params, grads, opt.state, opt.next_scalars())
+    return params
+
+  run, resumed = make(), make()
+  params = train(run, start, range(3))
+  torch.save(run.state_dict(), tmp_path / "state.pt")
+  resumed.load_state_dict(torch.load(tmp_path / "state.pt"))
+  got, want = (train(opt, params, range(3, 6)) for opt in (resumed, run))
+  fresh = train(make(), params, range(3, 6))
+  for k in want:
+    assert mx.array_equal(got[k], want[k]), k
+    assert not mx.array_equal(fresh[k], want[k]), k
+
+  other = mo.Optimizers(start, start, [], LR)
+  with pytest.raises(ValueError, match="other parameters"):
+    other.load_state_dict(run.state_dict())

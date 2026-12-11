@@ -1,4 +1,4 @@
-# Modified by Hongyi Hao, 2026: optional separate sim device (e.g. sim on cpu, learners on mps), opt-in fp32 Muon Newton-Schulz, the backend option with the hooks the MLX runner overrides, and a local run_config.json and metrics.jsonl for each run.
+# Modified by Hongyi Hao, 2026: optional separate sim device (e.g. sim on cpu, learners on mps), opt-in fp32 Muon Newton-Schulz, the backend option with the hooks the MLX runner overrides, a local run_config.json and metrics.jsonl for each run, and stopping and resuming a run.
 from __future__ import annotations
 
 import time
@@ -6,7 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import torch
 import tyro
@@ -28,6 +28,13 @@ from supermimic.representations import StateRepresentation, create_representatio
 from supermimic.runners.exporter import export_actor_as_onnx
 from supermimic.runners.local_run import save_run_config
 from supermimic.runners.reset_sampling import ReturnSampler, ReturnSamplerCfg
+from supermimic.runners.resume import (
+  StopRequest,
+  drop_rows_from,
+  load_optimizer_state,
+  load_resume_state,
+  save_resume_state,
+)
 from supermimic.sim_context import SimContext
 from supermimic.tasks.task_spec import (
   TasksCfg,
@@ -443,6 +450,19 @@ class SuperMimicRunner:
         artifact = api.artifact(name)
         wandb.run.use_artifact(artifact)
 
+  def _save_run_config(self, log_dir: Path) -> None:
+    """Record the settings that rebuild this run (see train.py's ``--resume``)."""
+    save_run_config(
+      log_dir,
+      self.task_id,
+      asdict(self.cfg),
+      self.motion_cmd.cfg.motion_file,
+      num_envs=self.env.num_envs,
+      seed=self.env.unwrapped.cfg.seed,
+      device=self.device,
+      sim_device=None if self.sim_device == self.device else self.sim_device,
+    )
+
   def _cleanup(self) -> None:
     """Close environment and finish W&B run."""
     env_close_fn = getattr(self.env, "close", None)
@@ -631,10 +651,94 @@ class SuperMimicRunner:
     """Called before checkpointing, for a backend that trains copies of the torch
     modules."""
 
-  def run(self) -> None:
-    log_dir = self._create_log_dir()
-    motion_file = self.motion_cmd.cfg.motion_file
-    save_run_config(log_dir, self.task_id, asdict(self.cfg), motion_file)
+  def _load_checkpoint_modules(self) -> None:
+    """The reverse, called after the torch modules were loaded."""
+
+  def _optimizers(self) -> dict[str, list]:
+    """Every optimizer, by the model it trains."""
+    learner = self.policy_learner
+    optimizers = {
+      "world_model": self.world_model_learner.optimizers,
+      "actor": learner.actor_optimizers,
+    }
+    if isinstance(learner, ActorCriticPolicyLearner):
+      optimizers["critic"] = learner.critic_optimizers
+    return optimizers
+
+  def _seed(self, seed: int) -> None:
+    torch.manual_seed(seed)
+
+  def _resume_state(self, step: int, log_count: int) -> dict[str, Any]:
+    """The ``resume.pt`` contents after training step ``step``."""
+    critic = getattr(self.policy_learner, "critic", None)
+    sampler = self._sampler
+    return {
+      "backend": self.cfg.backend,
+      "step": step,
+      "log_count": log_count,
+      "tot_timesteps": self.logger.tot_timesteps,
+      "tot_time": self.logger.tot_time,
+      "world_model": self._wm.bundle(),
+      "actor": self.policy_learner.actor.state_dict(),
+      "critic": None if critic is None else critic.state_dict(),
+      "optimizers": {
+        name: [optimizer.state_dict() for optimizer in optimizers]
+        for name, optimizers in self._optimizers().items()
+      },
+      "sampler": None
+      if sampler is None
+      else {name: getattr(sampler, name) for name in ("value", "count", "effort")},
+    }
+
+  def _load_resume_state(self, state: dict[str, Any]) -> None:
+    if state["backend"] != self.cfg.backend:
+      raise ValueError(
+        f"the run was trained with the {state['backend']} backend and cannot be "
+        f"resumed with {self.cfg.backend}"
+      )
+    self._wm.load_bundle(state["world_model"])
+    self.policy_learner.actor.load_state_dict(state["actor"])
+    critic = getattr(self.policy_learner, "critic", None)
+    if critic is not None:
+      critic.load_state_dict(state["critic"])
+    self._load_checkpoint_modules()
+    for name, optimizers in self._optimizers().items():
+      for optimizer, saved in zip(optimizers, state["optimizers"][name], strict=True):
+        load_optimizer_state(optimizer, saved)
+    if self._sampler is not None and state["sampler"] is not None:
+      for name, saved in state["sampler"].items():
+        getattr(self._sampler, name).copy_(saved)
+    self.logger.tot_timesteps = state["tot_timesteps"]
+    self.logger.tot_time = state["tot_time"]
+    # Other random draws than the run's first steps made.
+    self._seed(torch.initial_seed() + state["step"])
+
+  def _refill_buffer(self, num_steps: int) -> int:
+    """Step the env without training until the replay buffer holds what a run of
+    ``num_steps`` steps had in it. Returns the number of transitions."""
+    num_steps = min(num_steps, self.cfg.buffer_size)
+    if num_steps:
+      print(f"[INFO] Refilling the replay buffer ({num_steps} steps)...")
+    return sum(self.step() for _ in range(num_steps))
+
+  def run(self, resume_from: Path | None = None) -> None:
+    """Train. ``resume_from`` continues the run saved in that log directory."""
+    first_step = log_count = 0
+    if resume_from is None:
+      log_dir = self._create_log_dir()
+    else:
+      log_dir = resume_from
+      state = load_resume_state(log_dir)
+      first_step, log_count = state["step"] + 1, state["log_count"]
+      if first_step >= self.cfg.max_iterations:
+        raise SystemExit(
+          f"[ERROR] {log_dir} has already trained {first_step} steps: raise "
+          "--runner.max-iterations to train it further"
+        )
+      self._load_resume_state(state)
+      drop_rows_from(log_dir / "metrics.jsonl", log_count)
+      print(f"[INFO] Resuming {log_dir} at step {first_step}")
+    self._save_run_config(log_dir)
     self.logger.metrics_path = log_dir / "metrics.jsonl"
     self._init_wandb(log_dir)
 
@@ -651,16 +755,16 @@ class SuperMimicRunner:
       * self.cfg.replay_ratio
     )
 
-    num_collected_steps = 0
     start_time = time.time()
+    num_collected_steps = self._refill_buffer(first_step)
     wm_learn_time = 0.0
     policy_learn_time = 0.0
     loss_dict: dict[str, torch.Tensor] = {}
-    log_count = 0
     uploader = ThreadPoolExecutor(max_workers=1)
     upload: Future | None = None
+    stop = StopRequest()
 
-    for step in range(self.cfg.max_iterations):
+    for step in range(first_step, self.cfg.max_iterations):
       num_collected_steps += self.step()
 
       for _ in range(should_train(step)):
@@ -705,7 +809,7 @@ class SuperMimicRunner:
         policy_learn_time = 0
         num_collected_steps = 0
 
-      if step % self.cfg.save_interval == 0:
+      if step % self.cfg.save_interval == 0 or stop.requested:
         assert wandb.run is not None  # _init_wandb ran before the loop
         # The previous version must be logged before its files are overwritten.
         if upload is not None:
@@ -721,6 +825,7 @@ class SuperMimicRunner:
           critic_path = str(log_dir / "critic.pt")
           torch.save(critic.state_dict(), critic_path)
           checkpoint_files.append(critic_path)
+        save_resume_state(log_dir, self._resume_state(step, log_count))
         # Skip ONNX export on huge datasets.
         if (
           self._representation.actor_obs_mode == "proprio"
@@ -735,5 +840,10 @@ class SuperMimicRunner:
           )
         upload = uploader.submit(log_model_artifact, checkpoint_files)
 
+      if stop.requested:
+        print(f"[INFO] Stopped after step {step}. To continue: --resume {log_dir}")
+        break
+
+    stop.restore()
     uploader.shutdown()
     self._cleanup()

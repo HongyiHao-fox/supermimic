@@ -10,7 +10,7 @@ the torch modules, so checkpoints, ONNX export and ``play.py`` are unchanged.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -18,7 +18,14 @@ import torch
 import torch.nn as nn
 
 from supermimic.learners.policy_learner import ActorCriticPolicyLearnerCfg
-from supermimic.mlx.bridge import ModelState, Params, load_module_state, to_mx, to_torch
+from supermimic.mlx.bridge import (
+  ModelState,
+  Params,
+  load_module_state,
+  module_state,
+  to_mx,
+  to_torch,
+)
 from supermimic.mlx.learners import (
   ActorCriticPolicyLearner,
   Batch,
@@ -112,6 +119,7 @@ class MlxSuperMimicRunner(SuperMimicRunner):
         cfg.mlx_grad_checkpoint,
       )
       self.policy_learner = _Learner(learner.update, actor)
+    self._mx_policy_learner = learner
     self._torch_actor, self._torch_critic = actor, critic
     self._act = mx.compile(self._sim_policy)
 
@@ -220,10 +228,30 @@ class MlxSuperMimicRunner(SuperMimicRunner):
       self.replay_buffer, self.cfg.history_length, self.cfg.policy.batch_size
     )
 
+  def _model_pairs(self) -> Iterator[tuple[nn.Module, ModelState]]:
+    """Each torch module and the MLX copy that is trained."""
+    yield self._dynamics, self._dynamics_state
+    yield self._torch_actor, self._actor_state
+    yield self._torch_critic, self._critic_state
+
   def _sync_checkpoint_modules(self) -> None:
-    for module, state in (
-      (self._dynamics, self._dynamics_state),
-      (self._torch_actor, self._actor_state),
-      (self._torch_critic, self._critic_state),
-    ):
+    for module, state in self._model_pairs():
       load_module_state(module, state.params, state.buffers)
+
+  def _load_checkpoint_modules(self) -> None:
+    for module, state in self._model_pairs():
+      state.params, state.buffers = module_state(module)
+
+  def _optimizers(self) -> dict[str, list]:
+    learner = self._mx_policy_learner
+    optimizers = {
+      "world_model": [self._wm_learner.optimizers],
+      "actor": [learner.actor_optimizers],
+    }
+    if isinstance(learner, ActorCriticPolicyLearner):
+      optimizers["critic"] = [learner.critic_optimizers]
+    return optimizers
+
+  def _seed(self, seed: int) -> None:
+    super()._seed(seed)
+    mx.random.seed(seed % 2**32)

@@ -1,10 +1,11 @@
-# Modified by Hongyi Hao, 2026: --sim-device builds the env on its own device (default: --device); --runner.backend mlx trains with MLX.
+# Modified by Hongyi Hao, 2026: --sim-device builds the env on its own device (default: --device); --runner.backend mlx trains with MLX; --resume continues a run.
 """Script to train World Model using SuperMimicRunner."""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 import mjlab.tasks  # noqa: F401
 import tyro
@@ -12,6 +13,9 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.tasks.registry import list_tasks, load_env_cfg
 
 import supermimic.tasks  # noqa: F401
+from supermimic.runners.local_run import load_run_config
+from supermimic.runners.resume import RESUME_FILE
+from supermimic.runners.run_config import load_runner_cfg
 from supermimic.runners.supermimic_runner import SuperMimicRunner, SuperMimicRunnerCfg
 from supermimic.scripts.train_utils import (
   create_env,
@@ -21,7 +25,15 @@ from supermimic.scripts.train_utils import (
 
 
 @dataclass
-class TrainConfig:
+class ResumeConfig:
+  resume: str | None = None
+  """Continue the run in this log directory, e.g. logs/<task>/<timestamp>. The run's
+  settings become the defaults, except its ``--env`` options (only the seed is
+  kept): repeat those."""
+
+
+@dataclass(kw_only=True)
+class TrainConfig(ResumeConfig):
   env: ManagerBasedRlEnvCfg
   runner: SuperMimicRunnerCfg
 
@@ -42,6 +54,27 @@ class TrainConfig:
       runner=SuperMimicRunnerCfg(),
     )
 
+  @staticmethod
+  def from_run(task_id: str, log_dir: str) -> "TrainConfig":
+    """The settings of the run saved in ``log_dir``."""
+    if not (Path(log_dir) / RESUME_FILE).exists():
+      raise SystemExit(
+        f"[ERROR] {log_dir} has no {RESUME_FILE}: it is not a run's log directory, "
+        "or the run was made before resuming was added"
+      )
+    saved = load_run_config(Path(log_dir))
+    if saved["task_id"] != task_id:
+      raise SystemExit(f"[ERROR] {log_dir} is a run of {saved['task_id']}")
+    cfg = TrainConfig.from_task(task_id)
+    cfg.runner = load_runner_cfg(saved)
+    cfg.runner.wandb_run_path = None  # the run's own weights replace its warm start
+    cfg.env.seed = saved["seed"]
+    for name in ("num_envs", "device", "sim_device"):
+      setattr(cfg, name, saved[name])
+    motion = saved["motion_file"]
+    cfg.motion_file = motion if isinstance(motion, str) else ",".join(motion)
+    return cfg
+
 
 def main() -> None:
   # Parse first argument to choose the task.
@@ -52,11 +85,20 @@ def main() -> None:
     return_unknown_args=True,
     config=mjlab.TYRO_FLAGS,
   )
-  args = tyro.cli(
-    TrainConfig,
+  # A resumed run's settings have to be known before the options are parsed.
+  resume = tyro.cli(
+    ResumeConfig,
     args=remaining_args,
-    default=TrainConfig.from_task(chosen_task),
+    add_help=False,
+    return_unknown_args=True,
     config=mjlab.TYRO_FLAGS,
+  )[0].resume
+  if resume is None:
+    default = TrainConfig.from_task(chosen_task)
+  else:
+    default = TrainConfig.from_run(chosen_task, resume)
+  args = tyro.cli(
+    TrainConfig, args=remaining_args, default=default, config=mjlab.TYRO_FLAGS
   )
 
   runner_cls = SuperMimicRunner
@@ -110,7 +152,7 @@ def main() -> None:
     sim_device=sim_device,
   )
 
-  runner.run()
+  runner.run(None if args.resume is None else Path(args.resume))
 
 
 if __name__ == "__main__":

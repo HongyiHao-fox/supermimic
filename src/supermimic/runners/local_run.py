@@ -2,7 +2,7 @@
 
 Added by Hongyi Hao, 2026, so that a run trained offline (``WANDB_MODE=offline``)
 can be played back and evaluated from its log directory. Upstream reads the
-config from the W&B server.
+config from the W&B server. ``train.py --resume`` reads it too.
 """
 
 from __future__ import annotations
@@ -15,9 +15,15 @@ RUN_CONFIG = "run_config.json"
 
 
 def save_run_config(
-  log_dir: Path, task_id: str, runner_cfg: dict[str, Any], motion_file: str | list[str]
+  log_dir: Path,
+  task_id: str,
+  runner_cfg: dict[str, Any],
+  motion_file: str | list[str],
+  **settings: Any,
 ) -> None:
-  config = {"task_id": task_id, "motion_file": motion_file, "runner_cfg": runner_cfg}
+  """``settings`` are more of train.py's options, saved under their own names."""
+  config = {"task_id": task_id, "motion_file": motion_file, **settings}
+  config["runner_cfg"] = runner_cfg
   (log_dir / RUN_CONFIG).write_text(json.dumps(config, indent=2))
 
 
